@@ -723,5 +723,32 @@ class DailyIngestWorkflowTests(unittest.TestCase):
                 )
 
 
+class GeminiQuotaKindTests(unittest.TestCase):
+    MESSAGE = "429 RESOURCE_EXHAUSTED. You exceeded your current quota. quotaId: GenerateRequestsPer{}PerProjectPerModel-FreeTier"
+
+    def _call(self, period):
+        from jobs.retry import call_gemini_with_retry
+
+        replies = [RuntimeError(self.MESSAGE.format(period)), "ok"]
+
+        def reply():
+            item = replies.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return call_gemini_with_retry(reply, sleep_fn=lambda _seconds: None)
+
+    def test_per_minute_limit_is_retried(self):
+        self.assertEqual(self._call("Minute"), ("ok", 2))
+
+    def test_daily_limit_stops_without_retry(self):
+        from jobs.retry import GeminiQuotaError
+
+        with self.assertRaises(GeminiQuotaError) as caught:
+            self._call("Day")
+        self.assertEqual(caught.exception.attempts, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

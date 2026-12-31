@@ -23,6 +23,9 @@ _DAILY_QUOTA_MARKERS = (
     "per day",
     "requestsperday",
 )
+# Per-minute limits use the same "exceeded your current quota" wording but clear within a minute.
+_MINUTE_QUOTA_MARKERS = ("perminute", "per_minute", "per minute")
+_DAY_QUOTA_MARKERS = ("perday", "per_day", "per day", "daily")
 _TRANSIENT_GEMINI_MARKERS = (
     "503",
     "500",
@@ -95,6 +98,8 @@ def is_daily_quota_error(exc: BaseException) -> bool:
     if isinstance(exc, GeminiQuotaError):
         return True
     text = _error_text(exc)
+    if any(marker in text for marker in _MINUTE_QUOTA_MARKERS) and not any(marker in text for marker in _DAY_QUOTA_MARKERS):
+        return False
     return any(marker in text for marker in _DAILY_QUOTA_MARKERS)
 
 
