@@ -81,7 +81,7 @@ WHERE e.event_id = %(event_id)s AND e.category = ANY(%(layers)s)
 
 
 class CursorStaleError(Exception):
-    """Raised when the underlying filtered event set changed since the cursor was minted."""
+    """Raised when a snapshot (offset) cursor arrives after the database has recovered."""
 
 
 @dataclass
@@ -646,10 +646,8 @@ def fetch_mart_events_page(
                 json.dumps(fp_payload, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
 
-            if cursor_data is not None and cursor_data[0] != fingerprint:
-                clear_cache()
-                raise CursorStaleError("Events changed; restart pagination without a cursor")
-
+            # A changed fingerprint does not invalidate a keyset cursor: each page resumes after
+            # the last event sent, so rows ingested mid-load cannot repeat or skip the others.
             cache_key = (
                 fingerprint,
                 tuple(layers),

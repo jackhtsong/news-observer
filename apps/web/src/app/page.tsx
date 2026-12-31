@@ -29,7 +29,7 @@ export default function Home() {
   const [selection, setSelection] = useState<Selection | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    getEvents(controller.signal).then(setResult).catch((error: unknown) => {
+    getEvents(controller.signal, setResult).then(setResult).catch((error: unknown) => {
       if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "Unable to load events.");
     });
     return () => controller.abort();

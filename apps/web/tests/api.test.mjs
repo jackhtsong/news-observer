@@ -33,6 +33,16 @@ test("loads all pages and preserves the cancellation signal", async () => {
   assert.equal(result.mode, "api");
 });
 
+test("hands over the first page early, then resolves with every event", async () => {
+  const replies = [response(fixtures.slice(0, 1), "next"), response(fixtures.slice(1))];
+  mock.method(globalThis, "fetch", async () => replies.shift());
+  const early = [];
+  const result = await getEvents(undefined, loaded => early.push(loaded));
+  assert.deepEqual(early.map(loaded => loaded.data.events), [fixtures.slice(0, 1)]);
+  assert.equal(early[0].mode, "api");
+  assert.deepEqual(result.data.events, fixtures);
+});
+
 test("restarts once on 409 and discards old partial data", async () => {
   const replies = [response(fixtures.slice(0, 1), "next"), new Response(null, { status: 409 }), response(fixtures.slice(1))];
   const calls = [];

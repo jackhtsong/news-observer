@@ -22,7 +22,9 @@ export type EventsResponse = {
   events: Event[];
   nextCursor: string | null;
 };
-export async function getEvents(signal?: AbortSignal) {
+export type LoadedEvents = { data: EventsResponse; mode: string };
+/** Load every page. `onFirstPage` gets the newest events early, while the rest still load. */
+export async function getEvents(signal?: AbortSignal, onFirstPage?: (loaded: LoadedEvents) => void): Promise<LoadedEvents> {
   // A refresh can invalidate a cursor. Discard the partial dataset and retry
   // once, so the globe never combines pages from different snapshots.
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -42,13 +44,10 @@ export async function getEvents(signal?: AbortSignal) {
       }
       const page = (await response.json()) as EventsResponse;
       collected.push(...page.events);
-      if (!page.nextCursor) {
-        const samples = page.sourceStatus.news === "fixture" && page.sourceStatus.gdelt === "fixture";
-        return {
-          data: { ...page, events: collected },
-          mode: samples ? "fixture" : response.headers.get("X-Data-Mode") ?? "unknown",
-        };
-      }
+      const samples = page.sourceStatus.news === "fixture" && page.sourceStatus.gdelt === "fixture";
+      const mode = samples ? "fixture" : response.headers.get("X-Data-Mode") ?? "unknown";
+      if (!page.nextCursor) return { data: { ...page, events: collected }, mode };
+      if (!cursor && !signal?.aborted) onFirstPage?.({ data: page, mode });
       if (seen.has(page.nextCursor)) throw new Error("The API repeated an event cursor. Retry loading events.");
       seen.add(page.nextCursor);
       cursor = page.nextCursor;
