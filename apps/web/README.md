@@ -36,11 +36,23 @@ Supported GET paths:
 - `/api/events` → `/events`
 - `/api/events/{id}` → `/events/{id}`
 - `/api/events/{id}/links` → `/events/{id}/links`
+- `/api/links` → `/links`
 - `/api/health` → `/health`
 
-API mode forwards query parameters and HTTP statuses. Requests time out after 10 seconds and return 502 when the backend cannot be reached. Fixture mode returns the complete fixed dataset; fixture filtering and pagination are not implemented. It does not contact FastAPI, and its health response reports `backendConnected: false`. API failures are displayed rather than silently switching to sample data.
+API mode forwards query parameters and HTTP statuses. Requests time out after 15 seconds by default
+(configurable via `API_PROXY_TIMEOUT_MS`), returning `504` on timeout and `502` when the backend
+cannot be reached while logging the underlying failure server-side. Fixture mode returns the
+complete fixed dataset; fixture filtering and pagination are not implemented. It does not contact
+FastAPI, and its health response reports `backendConnected: false`. API failures are displayed
+rather than silently switching to sample data.
 
-`src/lib/api.ts` is the browser data loader. `src/app/api/[...path]/route.ts` controls fixture mode and forwarding. Shared fixtures stay in the root `data/fixtures` folder. Both fixture and FastAPI link routes return an EventLink array. Expanded cards load this endpoint on demand through `src/components/related-event-controls.tsx`, resolve source/target IDs against the loaded Event array, and expose the existing tree controls. Empty results and errors are shown explicitly; no synthetic links are generated.
+`src/lib/api.ts` is the browser data loader. `src/app/api/[...path]/route.ts` controls fixture mode
+and forwarding. Shared fixtures stay in the root `data/fixtures` folder. `/api/links` returns
+compact EventLink summaries once on load so the globe can draw arcs, hover tooltips, and connection
+counts without fetching full reasoning text; clicking an arc loads full link details (`rationale`,
+`citations`, `model`) on demand from `/api/events/{id}/links` and caches them in memory. Expanded
+cards resolve source/target IDs against the loaded Event array and expose the existing tree
+controls. Empty results and errors are shown explicitly; no synthetic links are generated.
 
 ## Checks
 

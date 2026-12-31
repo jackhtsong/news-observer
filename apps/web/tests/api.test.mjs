@@ -47,6 +47,21 @@ test("does not retry an endlessly changing dataset", async () => {
   assert.equal(fetch.mock.callCount(), 2);
 });
 
+test("surfaces 504 timeout responses cleanly and rejects partial data", async () => {
+  mock.method(globalThis, "fetch", async () =>
+    Response.json({ error: "Upstream API request timed out", cause: "timeout" }, { status: 504 })
+  );
+  await assert.rejects(getEvents(), /504/);
+
+  mock.restoreAll();
+  const replies = [
+    response(fixtures.slice(0, 1), "page-2"),
+    Response.json({ error: "Upstream API request timed out", cause: "timeout" }, { status: 504 }),
+  ];
+  mock.method(globalThis, "fetch", async () => replies.shift());
+  await assert.rejects(getEvents(), /504/);
+});
+
 test("labels API-served fallback fixtures as samples", async () => {
   mock.method(globalThis, "fetch", async () => response(fixtures, null, { news: "fixture", gdelt: "fixture", tigerdata: "dark" }));
   assert.equal((await getEvents()).mode, "fixture");

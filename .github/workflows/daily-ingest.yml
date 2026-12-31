@@ -48,20 +48,60 @@ jobs:
         run: python -m jobs.ingest.apply_schema
 
       - name: Fetch news feeds
+        id: rss
+        continue-on-error: true
         run: python -m jobs.ingest.rss
 
       - name: Enrich news with Gemini
+        id: enrich
+        continue-on-error: true
         run: python -m jobs.news.enrich
 
       - name: Load GDELT conflict events
+        id: gdelt
+        continue-on-error: true
         run: python -m jobs.ingest
 
       - name: Fill missing thumbnails
+        id: thumbnails
+        continue-on-error: true
         run: python -m jobs.ingest.backfill_images --limit 200
 
       - name: Link related stories
+        id: link
+        continue-on-error: true
         run: python -m jobs.llm.link_events
 
       - name: Drop data older than 90 days
+        id: prune
         if: always()
         run: python -m jobs.ingest.prune --days 90
+
+      - name: Fail if any ingest step failed
+        if: ${{ !cancelled() }}
+        env:
+          RSS_OUTCOME: ${{ steps.rss.outcome }}
+          ENRICH_OUTCOME: ${{ steps.enrich.outcome }}
+          GDELT_OUTCOME: ${{ steps.gdelt.outcome }}
+          THUMBNAILS_OUTCOME: ${{ steps.thumbnails.outcome }}
+          LINK_OUTCOME: ${{ steps.link.outcome }}
+          PRUNE_OUTCOME: ${{ steps.prune.outcome }}
+        run: |
+          failed=""
+          for pair in \
+            "rss:$RSS_OUTCOME" \
+            "enrich:$ENRICH_OUTCOME" \
+            "gdelt:$GDELT_OUTCOME" \
+            "thumbnails:$THUMBNAILS_OUTCOME" \
+            "link:$LINK_OUTCOME" \
+            "prune:$PRUNE_OUTCOME"; do
+            name="${pair%%:*}"
+            outcome="${pair#*:}"
+            if [ "$outcome" = "failure" ]; then
+              failed="${failed:+$failed, }$name"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Daily ingest failed in step(s): $failed"
+            exit 1
+          fi

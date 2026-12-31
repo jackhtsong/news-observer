@@ -7,10 +7,12 @@ reported twice, and causal relationships.
 Architecture: Smart candidate generation + batch AI reasoning + quality filtering
 """
 
+import contextvars
 import json
 import os
 import sys
 import time
+from dataclasses import dataclass
 from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 
@@ -21,8 +23,15 @@ for path in (API_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
 from jobs.news.sources import NEWS_SOURCES  # noqa: E402
+from jobs.retry import (  # noqa: E402
+    GeminiQuotaError,
+    GeminiTransientError,
+    call_gemini_with_retry,
+    run_db_with_retry,
+    safe_rollback,
+)
 
 # Configuration
 MODEL = "gemini-3.5-flash-lite"
@@ -36,6 +45,50 @@ RATE_LIMIT_DELAY = 4.5  # Seconds between API calls (15 per minute limit = 4 sec
 WINDOW_DAYS = 3
 MAX_CANDIDATES = 6
 MAX_CALLS = 250
+
+
+@dataclass
+class _CallBudget:
+    max_calls: int
+    used: int = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_calls - self.used)
+
+    def record(self, attempts: int) -> None:
+        self.used += attempts
+
+
+_CALL_BUDGET: contextvars.ContextVar[_CallBudget | None] = contextvars.ContextVar("_CALL_BUDGET", default=None)
+
+_LINK_UPSERT = """
+INSERT INTO mart.event_link (
+    link_id, source_id, target_id, relation,
+    confidence, rationale, citations, model
+) VALUES (
+    %(link_id)s, %(source_id)s, %(target_id)s, %(relation)s,
+    %(confidence)s, %(rationale)s, %(citations)s::jsonb, %(model)s
+)
+ON CONFLICT (link_id) DO UPDATE SET
+    relation = EXCLUDED.relation,
+    confidence = EXCLUDED.confidence,
+    rationale = EXCLUDED.rationale,
+    citations = EXCLUDED.citations,
+    model = EXCLUDED.model
+"""
+_RECENT_NEWS_SQL = """
+SELECT
+    event_id, category, title, summary,
+    occurred_at, lat, lng, keywords, linked_at IS NULL
+FROM mart.event
+WHERE source = ANY(%s)
+  AND occurred_at >= now() - make_interval(days => %s)
+  AND keywords IS NOT NULL
+  AND jsonb_array_length(keywords) > 0
+ORDER BY occurred_at DESC
+"""
+_MARK_LINKED_SQL = "UPDATE mart.event SET linked_at = now() WHERE event_id = ANY(%s)"
 
 # =============================================================================
 # SHARED UTILITIES
@@ -115,21 +168,7 @@ def _has_evidence(verification: dict) -> bool:
 
 def _insert_link(cursor, link: dict):
     """Insert link into mart.event_link table."""
-    cursor.execute("""
-        INSERT INTO mart.event_link (
-            link_id, source_id, target_id, relation,
-            confidence, rationale, citations, model
-        ) VALUES (
-            %(link_id)s, %(source_id)s, %(target_id)s, %(relation)s,
-            %(confidence)s, %(rationale)s, %(citations)s::jsonb, %(model)s
-        )
-        ON CONFLICT (link_id) DO UPDATE SET
-            relation = EXCLUDED.relation,
-            confidence = EXCLUDED.confidence,
-            rationale = EXCLUDED.rationale,
-            citations = EXCLUDED.citations,
-            model = EXCLUDED.model
-    """, link)
+    cursor.execute(_LINK_UPSERT, link)
 
 
 # =============================================================================
@@ -275,32 +314,51 @@ If no plausible connections exist, return empty array: []
 """
 
 
+def _record_budget_error(budget: _CallBudget | None, exc: GeminiTransientError | GeminiQuotaError) -> None:
+    if budget is not None and not getattr(exc, "_budget_recorded", False):
+        budget.record(exc.attempts)
+        exc._budget_recorded = True  # type: ignore[attr-defined]
+
+
 def _generate_hypotheses_batch(client, news_a: dict, candidates: list[dict]) -> list[dict]:
     """
     STAGE 1: Generate hypotheses about potential connections (liberal).
 
     Returns: List of hypothesis dicts with plausibility scores
     """
+    budget = _CALL_BUDGET.get()
+    prompt = _build_news_news_hypothesis_prompt(news_a, candidates)
     try:
-        prompt = _build_news_news_hypothesis_prompt(news_a, candidates)
-
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=prompt,
-            config={"response_mime_type": "application/json"},
+        response, attempts = call_gemini_with_retry(
+            lambda: client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            ),
+            budget_remaining=budget.remaining if budget is not None else None,
         )
-
-        data = json.loads(response.text.strip())
-
-        if not isinstance(data, list):
-            print(f"Warning: Expected list response, got {type(data)}")
-            return []
-
-        return data
-
+        if budget is not None:
+            budget.record(attempts)
+    except (GeminiTransientError, GeminiQuotaError) as exc:
+        _record_budget_error(budget, exc)
+        raise
     except Exception as e:
+        if budget is not None:
+            budget.record(1)
         print(f"Error in hypothesis generation: {e}")
         return []
+
+    try:
+        data = json.loads(response.text.strip())
+    except Exception as e:
+        print(f"Error parsing hypothesis response: {e}")
+        return []
+
+    if not isinstance(data, list):
+        print(f"Warning: Expected list response, got {type(data)}")
+        return []
+
+    return data
 
 
 def _verify_hypothesis(client, hypothesis: dict, news_a: dict, news_b: dict) -> dict | None:
@@ -309,30 +367,47 @@ def _verify_hypothesis(client, hypothesis: dict, news_a: dict, news_b: dict) -> 
 
     Returns: Verification dict or None if verification fails
     """
+    budget = _CALL_BUDGET.get()
+    sys.path.insert(0, str(Path(__file__).parent))
+    from _verify_news_hypothesis import build_verification_prompt
+
     try:
-        # Import helper
-        sys.path.insert(0, str(Path(__file__).parent))
-        from _verify_news_hypothesis import build_verification_prompt
-
         prompt = build_verification_prompt(hypothesis, news_a, news_b)
-
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=prompt,
-            config={"response_mime_type": "application/json"},
-        )
-
-        data = json.loads(response.text.strip())
-
-        if not isinstance(data, dict):
-            print(f"Warning: Expected dict response, got {type(data)}")
-            return None
-
-        return data
-
     except Exception as e:
+        print(f"Error building verification prompt: {e}")
+        return None
+
+    try:
+        response, attempts = call_gemini_with_retry(
+            lambda: client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            ),
+            budget_remaining=budget.remaining if budget is not None else None,
+        )
+        if budget is not None:
+            budget.record(attempts)
+    except (GeminiTransientError, GeminiQuotaError) as exc:
+        _record_budget_error(budget, exc)
+        raise
+    except Exception as e:
+        if budget is not None:
+            budget.record(1)
         print(f"Error in hypothesis verification: {e}")
         return None
+
+    try:
+        data = json.loads(response.text.strip())
+    except Exception as e:
+        print(f"Error parsing verification response: {e}")
+        return None
+
+    if not isinstance(data, dict):
+        print(f"Warning: Expected dict response, got {type(data)}")
+        return None
+
+    return data
 
 
 def _verify_news_news_batch(client, news_a: dict, candidates: list[dict]) -> tuple[list[dict], int]:
@@ -341,7 +416,9 @@ def _verify_news_news_batch(client, news_a: dict, candidates: list[dict]) -> tup
 
     Returns: (verified link dicts with two-dimensional confidence, verification API calls made)
     """
-    # STAGE 1: Generate hypotheses (1 API call)
+    budget = _CALL_BUDGET.get()
+
+    # STAGE 1: Generate hypotheses (1 API call, plus any transient retries)
     hypotheses = _generate_hypotheses_batch(client, news_a, candidates)
 
     if not hypotheses:
@@ -359,7 +436,8 @@ def _verify_news_news_batch(client, news_a: dict, candidates: list[dict]) -> tup
     print(f"    {len(high_plausibility)} hypotheses above plausibility threshold")
 
     verified_links = []
-    verify_calls = 0
+    verify_calls_fallback = 0
+    verify_budget_start = budget.used if budget is not None else 0
 
     # STAGE 2: Verify each high-plausibility hypothesis
     for hypothesis in high_plausibility:
@@ -371,9 +449,9 @@ def _verify_news_news_batch(client, news_a: dict, candidates: list[dict]) -> tup
             print(f"    Skipping unknown article_id from model: {article_id}")
             continue
 
-        # Verify with evidence (1 API call per hypothesis)
+        # Verify with evidence (1 API call per hypothesis, plus any transient retries)
         verification = _verify_hypothesis(client, hypothesis, news_a, news_b)
-        verify_calls += 1
+        verify_calls_fallback += 1
         time.sleep(RATE_LIMIT_DELAY)  # Rate limit
 
         if not verification or not verification.get('accept'):
@@ -396,37 +474,15 @@ def _verify_news_news_batch(client, news_a: dict, candidates: list[dict]) -> tup
 
         verified_links.append(link_data)
 
+    verify_budget_delta = (budget.used - verify_budget_start) if budget is not None else 0
+    verify_calls = verify_budget_delta if verify_budget_delta > 0 else verify_calls_fallback
     return verified_links, verify_calls
 
 
-def link_news_to_news(conn, client, max_calls: int = MAX_CALLS) -> dict:
-    """
-    Link news articles to each other.
-
-    Uses mechanism-first AI reasoning with batch processing.
-
-    Returns: Summary dict with counts and statistics
-    """
-    print("\n=== LINKING NEWS ↔ NEWS ===")
-
-    cursor = conn.cursor()
-
-    # Fetch recent news events; linked_at is NULL for stories no run has processed yet
-    cursor.execute("""
-        SELECT
-            event_id, category, title, summary,
-            occurred_at, lat, lng, keywords, linked_at IS NULL
-        FROM mart.event
-        WHERE source = ANY(%s)
-          AND occurred_at >= now() - make_interval(days => %s)
-          AND keywords IS NOT NULL
-          AND jsonb_array_length(keywords) > 0
-        ORDER BY occurred_at DESC
-    """, (list(NEWS_SOURCES), WINDOW_DAYS))
-
+def _rows_to_news_events(rows) -> tuple[list[dict], set[str]]:
     news_events = []
     pending = set()
-    for row in cursor.fetchall():
+    for row in rows:
         if row[8]:
             pending.add(row[0])
         news_events.append({
@@ -439,18 +495,52 @@ def link_news_to_news(conn, client, max_calls: int = MAX_CALLS) -> dict:
             'lng': row[6],
             'keywords': row[7] or [],
         })
+    return news_events, pending
+
+
+def link_news_to_news(conn, client, max_calls: int = MAX_CALLS, *, connect_fn=None) -> dict:
+    """
+    Link news articles to each other.
+
+    Uses mechanism-first AI reasoning with batch processing. When `conn is None`, opens
+    short-lived retried DB connections only to read candidates and persist each story's
+    links, keeping no DB connection open across Gemini calls.
+
+    Returns: Summary dict with counts and statistics
+    """
+    print("\n=== LINKING NEWS ↔ NEWS ===")
+
+    cursor = None
+    if conn is None:
+        def _load_and_mark_empty(db_conn):
+            with db_conn.cursor() as cur:
+                cur.execute(_RECENT_NEWS_SQL, (list(NEWS_SOURCES), WINDOW_DAYS))
+                rows = cur.fetchall()
+            events, pend = _rows_to_news_events(rows)
+            cands = _find_news_news_candidates(events, pend)
+            if client is not None:
+                empty_ids = list(pend - set(cands))
+                if empty_ids:
+                    with db_conn.transaction():
+                        with db_conn.cursor() as cur:
+                            cur.execute(_MARK_LINKED_SQL, (empty_ids,))
+            return events, pend, cands
+
+        news_events, pending, candidates_by_news = run_db_with_retry(_load_and_mark_empty, connect_fn=connect_fn)
+    else:
+        cursor = conn.cursor()
+        cursor.execute(_RECENT_NEWS_SQL, (list(NEWS_SOURCES), WINDOW_DAYS))
+        news_events, pending = _rows_to_news_events(cursor.fetchall())
+        candidates_by_news = _find_news_news_candidates(news_events, pending)
 
     print(f"Found {len(news_events)} news events in the last {WINDOW_DAYS} days, {len(pending)} not yet linked")
-
-    # Generate candidates
     print("\nGenerating candidates...")
-    candidates_by_news = _find_news_news_candidates(news_events, pending)
-
     total_candidates = sum(len(cands) for cands in candidates_by_news.values())
     print(f"Found {total_candidates} candidate pairs across {len(candidates_by_news)} news articles")
 
     if client is None:  # Dry run: report candidates only, no API calls or writes
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
         return {
             'type': 'news_news',
             'dry_run': True,
@@ -459,51 +549,95 @@ def link_news_to_news(conn, client, max_calls: int = MAX_CALLS) -> dict:
         }
 
     def mark_linked(event_ids):
-        cursor.execute("UPDATE mart.event SET linked_at = now() WHERE event_id = ANY(%s)", (list(event_ids),))
+        cursor.execute(_MARK_LINKED_SQL, (list(event_ids),))
 
-    # New stories with nothing to compare against are done already.
-    mark_linked(pending - set(candidates_by_news))
-    conn.commit()
+    if conn is not None:
+        # New stories with nothing to compare against are done already.
+        mark_linked(pending - set(candidates_by_news))
+        conn.commit()
+
+    def persist_story(news_id: str, links_to_insert: list[dict]) -> None:
+        if conn is None:
+            def _write_story(db_conn) -> None:
+                with db_conn.transaction():
+                    with db_conn.cursor() as cur:
+                        if links_to_insert:
+                            cur.executemany(_LINK_UPSERT, links_to_insert)
+                        cur.execute(_MARK_LINKED_SQL, ([news_id],))
+
+            run_db_with_retry(_write_story, connect_fn=connect_fn)
+        else:
+            mark_linked([news_id])
+            conn.commit()
 
     # Verify relationships with Gemini (batched)
     links_created = 0
     links_rejected = 0
-    api_calls = 0
     stopped_early = False
+    budget = _CallBudget(max_calls=max_calls)
+    token = _CALL_BUDGET.set(budget)
 
     print("\nVerifying relationships with AI (two-stage)...")
 
-    for news_id, candidates in candidates_by_news.items():
-        if api_calls >= max_calls:
-            stopped_early = True
-            print(f"\n  Reached the {max_calls}-call budget; the remaining stories wait for the next run.")
-            break
-        # Find the source news event
-        news_a = next(n for n in news_events if n['id'] == news_id)
+    try:
+        for news_id, candidates in candidates_by_news.items():
+            if budget.used >= max_calls:
+                stopped_early = True
+                print(f"\n  Reached the {max_calls}-call budget; the remaining stories wait for the next run.")
+                break
+            news_a = next(n for n in news_events if n['id'] == news_id)
 
-        print(f"\n  Analyzing: {news_a['id'][:40]}...")
-        try:
-            calls_used, created, rejected = _link_one(cursor, client, news_a, candidates)
-        except Exception as error:  # noqa: BLE001 — an unexpected model reply skips this story, not the run
-            conn.rollback()
-            print(f"    Skipped: {type(error).__name__}: {str(error)[:160]}")
-            calls_used, created, rejected = 1, 0, 0
-        api_calls += calls_used
-        links_created += created
-        links_rejected += rejected
+            print(f"\n  Analyzing: {news_a['id'][:40]}...")
+            used_before = budget.used
+            collected_links: list[dict] = []
+            target = collected_links if conn is None else cursor
+            try:
+                calls_used, created, rejected = _link_one(target, client, news_a, candidates)
+                if budget.used == used_before:
+                    budget.record(calls_used)
+            except GeminiQuotaError as error:
+                _record_budget_error(budget, error)
+                if conn is not None:
+                    safe_rollback(conn)
+                stopped_early = True
+                print(f"    Gemini daily quota reached ({str(error)[:160]}); leaving story pending and stopping.")
+                break
+            except GeminiTransientError as error:
+                _record_budget_error(budget, error)
+                if conn is not None:
+                    safe_rollback(conn)
+                stopped_early = True
+                detail = str(error.cause or error)[:160]
+                print(
+                    f"    Gemini transient failure after {error.attempts} attempts ({detail}); "
+                    f"leaving story pending and stopping ({budget.used}/{max_calls} calls)."
+                )
+                break
+            except Exception as error:  # noqa: BLE001 — an unexpected model reply skips this story, not the run
+                if conn is not None:
+                    safe_rollback(conn)
+                print(f"    Skipped: {type(error).__name__}: {str(error)[:160]}")
+                if budget.used == used_before:
+                    budget.record(1)
+                collected_links = []
+                created, rejected = 0, 0
 
-        # Commit per source article so a crash only loses the article in progress;
-        # a skipped story is marked too, so a reply that always fails is not retried daily.
-        mark_linked([news_id])
-        conn.commit()
+            links_created += created
+            links_rejected += rejected
 
-    cursor.close()
+            # Persist per source article so a crash only loses the article in progress;
+            # a skipped non-transient story is marked too, so a bad reply is not retried daily.
+            persist_story(news_id, collected_links)
+    finally:
+        _CALL_BUDGET.reset(token)
+        if cursor is not None:
+            cursor.close()
 
     return {
         'type': 'news_news',
         'news_count': len(news_events),
         'candidates_evaluated': total_candidates,
-        'api_calls': api_calls,
+        'api_calls': budget.used,
         'links_created': links_created,
         'links_rejected': links_rejected,
         'stopped_early': stopped_early,
@@ -511,16 +645,20 @@ def link_news_to_news(conn, client, max_calls: int = MAX_CALLS) -> dict:
     }
 
 
-def _link_one(cursor, client, news_a: dict, candidates: list[dict]) -> tuple[int, int, int]:
-    """Verify one story's candidates and insert its links. Returns (API calls, created, rejected)."""
-    api_calls = links_created = links_rejected = 0
-    # Process in batches
+def _build_story_links(client, news_a: dict, candidates: list[dict]) -> tuple[int, list[dict], int]:
+    """Verify one story's candidates without touching the DB. Returns (API calls, links, rejected)."""
+    budget = _CALL_BUDGET.get()
+    api_calls = links_rejected = 0
+    links_to_insert: list[dict] = []
+
     for batch_start in range(0, len(candidates), BATCH_SIZE_NEWS):
         batch = candidates[batch_start:batch_start + BATCH_SIZE_NEWS]
+        batch_budget_start = budget.used if budget is not None else 0
 
         # Two-stage verification (hypothesis generation + verification calls)
         verified, verify_calls = _verify_news_news_batch(client, news_a, batch)
-        api_calls += 1 + verify_calls  # Hypothesis generation + verifications
+        batch_delta = (budget.used - batch_budget_start) if budget is not None else 0
+        api_calls += batch_delta if batch_delta > 0 else (1 + verify_calls)
 
         # Rate limiting for hypothesis call
         time.sleep(RATE_LIMIT_DELAY)
@@ -563,8 +701,7 @@ def _link_one(cursor, client, news_a: dict, candidates: list[dict]) -> tuple[int
                 'model': MODEL,
             }
 
-            _insert_link(cursor, link)
-            links_created += 1
+            links_to_insert.append(link)
 
             # Show results with two-dimensional confidence
             plaus = link_data.get('confidence_plausibility', 0)
@@ -572,7 +709,18 @@ def _link_one(cursor, client, news_a: dict, candidates: list[dict]) -> tuple[int
             print(f"    ✓ {link_data['article_id'][:30]:30} "
                   f"({link['relation']:20} conf={confidence:.2f} p={plaus:.2f} e={evid:.2f})")
 
-    return api_calls, links_created, links_rejected
+    return api_calls, links_to_insert, links_rejected
+
+
+def _link_one(cursor, client, news_a: dict, candidates: list[dict]) -> tuple[int, int, int]:
+    """Verify one story's candidates and insert (or collect) its links. Returns (API calls, created, rejected)."""
+    api_calls, links_to_insert, links_rejected = _build_story_links(client, news_a, candidates)
+    if isinstance(cursor, list):
+        cursor.extend(links_to_insert)
+    elif cursor is not None:
+        for link in links_to_insert:
+            _insert_link(cursor, link)
+    return api_calls, len(links_to_insert), links_rejected
 
 
 # =============================================================================
@@ -613,22 +761,12 @@ def link_all_events(dry_run: bool = False, max_calls: int = MAX_CALLS) -> dict:
 
         client = genai.Client(api_key=api_key)
 
-    import psycopg
-
-    conn = psycopg.connect(database_url(), connect_timeout=20)
-
-    try:
-        results = {
-            "ok": True,
-            "status": "dry_run" if dry_run else "complete",
-        }
-
-        results['news_news'] = link_news_to_news(conn, client, max_calls)
-
-        return results
-
-    finally:
-        conn.close()
+    results = {
+        "ok": True,
+        "status": "dry_run" if dry_run else "complete",
+    }
+    results['news_news'] = link_news_to_news(None, client, max_calls)
+    return results
 
 
 def main():

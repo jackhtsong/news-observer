@@ -12,10 +12,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
-if str(API_DIR) not in sys.path:
-    sys.path.insert(0, str(API_DIR))
+for path in (API_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
+from jobs.retry import default_connect, run_db_with_retry  # noqa: E402
 
 MIGRATIONS = (
     "001_init.sql",
@@ -26,6 +28,7 @@ MIGRATIONS = (
     "007_local_news.sql",
     "008_event_publisher.sql",
     "010_link_progress.sql",
+    "011_api_indexes.sql",
 )
 
 
@@ -37,16 +40,19 @@ def main() -> None:
             "(see .env.example), then run: python -m jobs.ingest.apply_schema"
         )
         raise SystemExit(1)
-    import psycopg
 
-    with psycopg.connect(database_url(), connect_timeout=30) as conn:
-        with conn.cursor() as cur:
-            for name in MIGRATIONS:
-                # One call per file: without parameters, psycopg sends all of its statements,
-                # including DO $$ … $$ blocks that a split on ";" would break.
-                cur.execute((REPO_ROOT / "sql" / name).read_text(encoding="utf-8"))
-                print(f"Applied sql/{name}")
-        conn.commit()
+    sql_files = [(name, (REPO_ROOT / "sql" / name).read_text(encoding="utf-8")) for name in MIGRATIONS]
+
+    def _apply(conn) -> None:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                for name, sql_text in sql_files:
+                    # One call per file: without parameters, psycopg sends all of its statements,
+                    # including DO $$ … $$ blocks that a split on ";" would break.
+                    cur.execute(sql_text)
+                    print(f"Applied sql/{name}")
+
+    run_db_with_retry(_apply, connect_fn=lambda: default_connect(timeout=30))
 
 
 if __name__ == "__main__":

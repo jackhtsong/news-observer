@@ -22,10 +22,14 @@ from urllib.request import Request, urlopen
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
-if str(API_DIR) not in sys.path:
-    sys.path.insert(0, str(API_DIR))
+for path in (API_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
+from jobs.retry import run_db_with_retry  # noqa: E402
+
+BATCH_SIZE = 50
 
 ACLED_TOKEN_URL = "https://acleddata.com/oauth/token"
 ACLED_READ_URL = "https://acleddata.com/api/acled/read"
@@ -103,22 +107,24 @@ ON CONFLICT (source, source_event_id) DO UPDATE SET
 """
 
 
+_EVENT_TAG_INSERT = """
+INSERT INTO mart.event_tag (event_id, tag, tag_kind)
+VALUES (%s, %s, %s)
+ON CONFLICT (event_id, tag) DO NOTHING
+"""
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _connect():
-    import psycopg
-
-    return psycopg.connect(database_url(), connect_timeout=20)
-
-
-def _record_batch(cur, source: str, payload) -> str:
-    batch_id = str(uuid.uuid4())
+def _record_batch(cur, source: str, payload, *, batch_id: str | None = None) -> str:
+    batch_id = batch_id or str(uuid.uuid4())
     cur.execute(
         """
         INSERT INTO raw.ingest_batch (batch_id, source, pulled_at, payload)
         VALUES (%s, %s, %s, %s::jsonb)
+        ON CONFLICT (batch_id) DO NOTHING
         """,
         (batch_id, source, _now(), json.dumps(payload)),
     )
@@ -417,7 +423,9 @@ def _fetch_acled_rows() -> tuple[list[dict] | None, dict | None, dict | None]:
     return rows[:ACLED_CAP], window, None
 
 
-def _upsert_acled_kind(cur, category: str, event_id: str, kind: dict) -> None:
+def _upsert_acled_kind_many(cur, category: str, rows: list[tuple[str, dict]]) -> None:
+    if not rows:
+        return
     fields = list(_ACLED_KIND_FIELDS)
     if category == "protest":
         fields.append("crowd_size")
@@ -425,56 +433,100 @@ def _upsert_acled_kind(cur, category: str, event_id: str, kind: dict) -> None:
     placeholders = ", ".join(["%s"] * (len(fields) + 1))
     updates = ", ".join(f"{name} = EXCLUDED.{name}" for name in fields)
     table = _ACLED_KIND_TABLE[category]
-    cur.execute(
+    params = [[event_id, *[kind.get(name) for name in fields]] for event_id, kind in rows]
+    cur.executemany(
         f"""
         INSERT INTO {table} ({columns})
         VALUES ({placeholders})
         ON CONFLICT (event_id) DO UPDATE SET {updates}
         """,
-        [event_id, *[kind.get(name) for name in fields]],
+        params,
     )
+
+
+def _upsert_acled_chunk(cur, chunk: list[dict], batch_id: str) -> None:
+    if not chunk:
+        return
+    event_rows = [
+        _blank_event(
+            event_id=item["event_id"],
+            source="acled",
+            source_event_id=item["source_event_id"],
+            category=item["category"],
+            subtype=item["subtype"],
+            title=item["title"],
+            summary=item["summary"],
+            info_url=ACLED_INFO_URL,
+            occurred_at=item["occurred_at"],
+            updated_at=item["updated_at"],
+            lng=item["lng"],
+            lat=item["lat"],
+            geo_precision=item["geo_precision"],
+            geo_source="native",
+            significance=item["significance"],
+            weight=item["weight"],
+            entities=json.dumps(item["entities"]),
+            raw_ref=f"raw.ingest_batch:{batch_id}",
+        )
+        for item in chunk
+    ]
+    cur.executemany(_EVENT_UPSERT, event_rows)
+
+    by_kind: dict[str, list[tuple[str, dict]]] = {}
+    for item in chunk:
+        by_kind.setdefault(item["category"], []).append((item["event_id"], item["kind"]))
+    for category, kind_rows in by_kind.items():
+        _upsert_acled_kind_many(cur, category, kind_rows)
+
+    event_ids = [item["event_id"] for item in chunk]
+    cur.execute("DELETE FROM mart.event_tag WHERE event_id = ANY(%s)", (event_ids,))
+    tag_rows = [(item["event_id"], tag, tag_kind) for item in chunk for tag, tag_kind in item["tags"]]
+    if tag_rows:
+        cur.executemany(_EVENT_TAG_INSERT, tag_rows)
 
 
 def load_acled(cur, rows: list[dict], window: dict) -> dict:
     prepared = [item for item in (prepare_acled_event(row) for row in rows) if item]
     counts = {category: 0 for category in _ACLED_KIND_TABLE}
     batch_id = _record_batch(cur, "acled", {"window": window, "kept": len(prepared), "cap": ACLED_CAP})
+    for start in range(0, len(prepared), BATCH_SIZE):
+        _upsert_acled_chunk(cur, prepared[start:start + BATCH_SIZE], batch_id)
     for item in prepared:
-        event_id = item["event_id"]
-        cur.execute(
-            _EVENT_UPSERT,
-            _blank_event(
-                event_id=event_id,
-                source="acled",
-                source_event_id=item["source_event_id"],
-                category=item["category"],
-                subtype=item["subtype"],
-                title=item["title"],
-                summary=item["summary"],
-                info_url=ACLED_INFO_URL,
-                occurred_at=item["occurred_at"],
-                updated_at=item["updated_at"],
-                lng=item["lng"],
-                lat=item["lat"],
-                geo_precision=item["geo_precision"],
-                geo_source="native",
-                significance=item["significance"],
-                weight=item["weight"],
-                entities=json.dumps(item["entities"]),
-                raw_ref=f"raw.ingest_batch:{batch_id}",
-            ),
-        )
-        _upsert_acled_kind(cur, item["category"], event_id, item["kind"])
-        cur.execute("DELETE FROM mart.event_tag WHERE event_id = %s", (event_id,))
-        for tag, tag_kind in item["tags"]:
-            cur.execute(
-                """
-                INSERT INTO mart.event_tag (event_id, tag, tag_kind)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (event_id, tag) DO NOTHING
-                """,
-                (event_id, tag, tag_kind),
-            )
+        counts[item["category"]] += 1
+    return {"source": "acled", "status": "ok", "events": len(prepared), **counts}
+
+
+def _write_acled_batches(
+    rows: list[dict],
+    window: dict,
+    *,
+    connect_fn=None,
+    batch_size: int = BATCH_SIZE,
+) -> dict:
+    prepared = [item for item in (prepare_acled_event(row) for row in rows) if item]
+    counts = {category: 0 for category in _ACLED_KIND_TABLE}
+    batch_id = str(uuid.uuid4())
+    payload = {"window": window, "kept": len(prepared), "cap": ACLED_CAP}
+
+    def _record(conn) -> None:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _record_batch(cur, "acled", payload, batch_id=batch_id)
+
+    run_db_with_retry(_record, connect_fn=connect_fn)
+
+    chunk_size = max(1, batch_size)
+    for start in range(0, len(prepared), chunk_size):
+        chunk = prepared[start:start + chunk_size]
+
+        def _write_chunk(conn, items=chunk) -> None:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _upsert_acled_chunk(cur, items, batch_id)
+
+        run_db_with_retry(_write_chunk, connect_fn=connect_fn)
+
+    for item in prepared:
         counts[item["category"]] += 1
     return {"source": "acled", "status": "ok", "events": len(prepared), **counts}
 
@@ -548,6 +600,48 @@ def read_conflict_csv(path: Path | None = None) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
+def _upsert_conflict_chunk(cur, chunk: list[dict], batch_id: str) -> None:
+    if not chunk:
+        return
+    event_rows = [
+        _blank_event(
+            event_id=item["event_id"],
+            source="conflict_csv",
+            source_event_id=item["source_event_id"],
+            category=item["category"],
+            subtype=item["subtype"],
+            title=item["title"],
+            summary=item["summary"],
+            info_url=item["info_url"],
+            occurred_at=item["occurred_at"],
+            updated_at=item["occurred_at"],
+            lng=item["lng"],
+            lat=item["lat"],
+            geo_precision=item["geo_precision"],
+            geo_source="native",
+            significance=item["significance"],
+            weight=item["weight"],
+            entities=json.dumps(item["entities"]),
+            raw_ref=f"raw.ingest_batch:{batch_id}",
+        )
+        for item in chunk
+    ]
+    cur.executemany(_EVENT_UPSERT, event_rows)
+
+    by_kind: dict[str, list[tuple[str, dict]]] = {}
+    for item in chunk:
+        if item["kind"] is not None:
+            by_kind.setdefault(item["category"], []).append((item["event_id"], item["kind"]))
+    for category, kind_rows in by_kind.items():
+        _upsert_acled_kind_many(cur, category, kind_rows)
+
+    event_ids = [item["event_id"] for item in chunk]
+    cur.execute("DELETE FROM mart.event_tag WHERE event_id = ANY(%s)", (event_ids,))
+    tag_rows = [(item["event_id"], tag, tag_kind) for item in chunk for tag, tag_kind in item["tags"]]
+    if tag_rows:
+        cur.executemany(_EVENT_TAG_INSERT, tag_rows)
+
+
 def load_conflict_csv(cur, rows: list[dict] | None = None, origin: str | None = None) -> dict:
     """Upsert conflict rows (finalconflictCSV.csv shape). `origin` names where they came from."""
     if rows is None:
@@ -558,48 +652,54 @@ def load_conflict_csv(cur, rows: list[dict] | None = None, origin: str | None = 
     prepared = [item for item in (prepare_conflict_csv_row(row) for row in rows) if item]
     counts = {category: 0 for category in sorted(CONFLICT_CSV_CATEGORIES)}
     batch_id = _record_batch(cur, "conflict_csv", {"origin": origin or "rows", "kept": len(prepared)})
+    for start in range(0, len(prepared), BATCH_SIZE):
+        _upsert_conflict_chunk(cur, prepared[start:start + BATCH_SIZE], batch_id)
     for item in prepared:
-        event_id = item["event_id"]
-        cur.execute(
-            _EVENT_UPSERT,
-            _blank_event(
-                event_id=event_id,
-                source="conflict_csv",
-                source_event_id=item["source_event_id"],
-                category=item["category"],
-                subtype=item["subtype"],
-                title=item["title"],
-                summary=item["summary"],
-                info_url=item["info_url"],
-                occurred_at=item["occurred_at"],
-                updated_at=item["occurred_at"],
-                lng=item["lng"],
-                lat=item["lat"],
-                geo_precision=item["geo_precision"],
-                geo_source="native",
-                significance=item["significance"],
-                weight=item["weight"],
-                entities=json.dumps(item["entities"]),
-                raw_ref=f"raw.ingest_batch:{batch_id}",
-            ),
-        )
-        if item["kind"] is not None:
-            _upsert_acled_kind(cur, item["category"], event_id, item["kind"])
-        cur.execute("DELETE FROM mart.event_tag WHERE event_id = %s", (event_id,))
-        for tag, tag_kind in item["tags"]:
-            cur.execute(
-                """
-                INSERT INTO mart.event_tag (event_id, tag, tag_kind)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (event_id, tag) DO NOTHING
-                """,
-                (event_id, tag, tag_kind),
-            )
         counts[item["category"]] += 1
     return {"source": "conflict_csv", "status": "ok", "origin": origin or "rows", "events": len(prepared), **counts}
 
 
-def run_ingest() -> dict:
+def _write_conflict_batches(
+    rows: list[dict] | None = None,
+    origin: str | None = None,
+    *,
+    connect_fn=None,
+    batch_size: int = BATCH_SIZE,
+) -> dict:
+    if rows is None:
+        if not CONFLICT_CSV_PATH.is_file():
+            return {"source": "conflict_csv", "status": "skipped", "detail": "finalconflictCSV.csv is missing"}
+        rows = read_conflict_csv()
+        origin = CONFLICT_CSV_PATH.name
+    prepared = [item for item in (prepare_conflict_csv_row(row) for row in rows) if item]
+    counts = {category: 0 for category in sorted(CONFLICT_CSV_CATEGORIES)}
+    batch_id = str(uuid.uuid4())
+    payload = {"origin": origin or "rows", "kept": len(prepared)}
+
+    def _record(conn) -> None:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _record_batch(cur, "conflict_csv", payload, batch_id=batch_id)
+
+    run_db_with_retry(_record, connect_fn=connect_fn)
+
+    chunk_size = max(1, batch_size)
+    for start in range(0, len(prepared), chunk_size):
+        chunk = prepared[start:start + chunk_size]
+
+        def _write_chunk(conn, items=chunk) -> None:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _upsert_conflict_chunk(cur, items, batch_id)
+
+        run_db_with_retry(_write_chunk, connect_fn=connect_fn)
+
+    for item in prepared:
+        counts[item["category"]] += 1
+    return {"source": "conflict_csv", "status": "ok", "origin": origin or "rows", "events": len(prepared), **counts}
+
+
+def run_ingest(*, connect_fn=None) -> dict:
     load_repo_env()
     if not database_configured():
         return {
@@ -607,8 +707,6 @@ def run_ingest() -> dict:
             "status": "needs_database_url",
             "detail": "Paste DATABASE_URL into the gitignored .env file, then run this again.",
         }
-    import psycopg
-
     from jobs.ingest import gdelt
 
     acled_rows, acled_window, acled_problem = _fetch_acled_rows()
@@ -618,34 +716,32 @@ def run_ingest() -> dict:
         gdelt_problem = None if gdelt_rows else "no usable events"
     except Exception as exc:  # noqa: BLE001 — network or format trouble: fall back to the bundled CSV
         gdelt_day, gdelt_rows, gdelt_problem = None, [], f"{type(exc).__name__}: {str(exc)[:160]}"
-    conn = psycopg.connect(database_url(), connect_timeout=20)
-    try:
-        if acled_problem:
-            summary.append(acled_problem)
-        else:
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    summary.append(load_acled(cur, acled_rows or [], acled_window or {}))
-        with conn.transaction():
-            with conn.cursor() as cur:
-                if gdelt_problem:
-                    summary.append({"source": "gdelt", "status": "error", "detail": gdelt_problem})
-                    summary.append(load_conflict_csv(cur))  # bundled fallback
-                else:
-                    summary.append(load_conflict_csv(cur, gdelt_rows, origin=f"gdelt:{gdelt_day}"))
-        # Thumbnails last, outside the loaders' transactions: only rows still without an
-        # image are looked up, so repeat runs are cheap. A failure here never fails ingest.
-        try:
-            from jobs.ingest.images import fill_missing_images
 
-            images = fill_missing_images(conn, sources=("conflict_csv",), log=lambda _line: None)
-            summary.append({"source": "images", "status": "ok", **images})
-        except Exception as exc:  # noqa: BLE001 — images are decoration; keep the loaded events
-            conn.rollback()
-            summary.append({"source": "images", "status": "error", "detail": str(exc)[:200]})
-        return {"ok": True, "status": "loaded", "sources": summary}
-    finally:
-        conn.close()
+    if acled_problem:
+        summary.append(acled_problem)
+    else:
+        summary.append(_write_acled_batches(acled_rows or [], acled_window or {}, connect_fn=connect_fn))
+
+    if gdelt_problem:
+        summary.append({"source": "gdelt", "status": "error", "detail": gdelt_problem})
+        summary.append(_write_conflict_batches(connect_fn=connect_fn))  # bundled fallback
+    else:
+        summary.append(_write_conflict_batches(gdelt_rows, origin=f"gdelt:{gdelt_day}", connect_fn=connect_fn))
+
+    # Thumbnails last, with no DB connection held open across HTTP lookups.
+    try:
+        from jobs.ingest.images import fill_missing_images
+
+        images = fill_missing_images(
+            sources=("conflict_csv",),
+            limit=200,
+            log=lambda _line: None,
+            connect_fn=connect_fn,
+        )
+        summary.append({"source": "images", "status": "ok", **images})
+    except Exception as exc:  # noqa: BLE001 — images are decoration; keep the loaded events
+        summary.append({"source": "images", "status": "error", "detail": str(exc)[:200]})
+    return {"ok": True, "status": "loaded", "sources": summary}
 
 
 def main() -> None:
