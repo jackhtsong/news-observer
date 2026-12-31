@@ -11,7 +11,7 @@ and significance. The place is geocoded with OpenStreetMap; when that fails the 
 at the centre of the country it is about. Stories with no single place (a worldwide market
 move, a global summit with no host named) cannot go on the globe and are rejected.
 
-Run:  python -m jobs.news.enrich [--limit N]
+Run:  python -m jobs.news.enrich [--limit N] [--max-calls 80]
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
@@ -30,10 +31,17 @@ for path in (API_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from db import LAYER_IDS, clean_terms, database_configured, database_url, load_repo_env  # noqa: E402
+from db import LAYER_IDS, clean_terms, database_configured, load_repo_env  # noqa: E402
 from jobs.news import geocode, sources  # noqa: E402
+from jobs.retry import (  # noqa: E402
+    GeminiQuotaError,
+    GeminiTransientError,
+    call_gemini_with_retry,
+    run_db_with_retry,
+)
 
 BATCH = 12  # items per Gemini call
+MAX_CALLS = 80  # Gemini call budget per run (free-tier safe while draining backlogs)
 MODEL = "gemini-3.5-flash-lite"
 SPECIFICITY = {"precise": "point", "city": "city", "region": "region", "country": "country"}
 COUNTRIES_GEOJSON = REPO_ROOT / "apps" / "web" / "src" / "data" / "countries.geojson.json"
@@ -125,77 +133,221 @@ INSERT INTO mart.event (
 )
 ON CONFLICT DO NOTHING
 """
+_FEED_ITEM_STATUS_UPDATE = "UPDATE raw.feed_item SET status = %s, verdict = %s::jsonb WHERE item_id = %s"
+_PENDING_SQL = """
+SELECT f.item_id, f.publisher_id, p.name, f.url, f.title, f.summary, f.image_url, f.published_at, f.fetched_at
+FROM raw.feed_item f JOIN mart.publisher p USING (publisher_id)
+WHERE f.status = 'pending' AND f.publisher_id = ANY(%s)
+ORDER BY f.published_at DESC NULLS LAST
+"""
+_PENDING_KEYS = (
+    "item_id",
+    "publisher_id",
+    "publisher_name",
+    "url",
+    "title",
+    "summary",
+    "image_url",
+    "published_at",
+    "fetched_at",
+)
+
+
+def enrich_pending(
+    client,
+    *,
+    limit: int = 0,
+    max_calls: int = MAX_CALLS,
+    connect_fn=None,
+    centroids: dict[str, tuple[float, float]] | None = None,
+    geocode_fn: Callable[[str], dict | None] | None = None,
+    gemini_fn: Callable | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    retry_sleep_fn: Callable[[float], None] | None = None,
+    rand_fn: Callable[[], float] | None = None,
+    log: Callable[[str], None] = print,
+) -> dict:
+    """Enrich pending feed items with short-lived retried DB connections and Gemini backoff."""
+    centroids = country_centroids() if centroids is None else centroids
+    geocode_lookup = geocode.geocode if geocode_fn is None else geocode_fn
+    gemini_call = call_gemini if gemini_fn is None else gemini_fn
+    nominatim_sleep = time.sleep if sleep_fn is None else sleep_fn
+    retry_sleep = sleep_fn if retry_sleep_fn is None else retry_sleep_fn
+
+    def _fetch_pending(conn) -> list[dict]:
+        rows = conn.execute(_PENDING_SQL, (list(sources.SOURCE_BY_PUBLISHER),)).fetchall()
+        return [dict(zip(_PENDING_KEYS, row)) for row in rows]
+
+    pending = run_db_with_retry(_fetch_pending, connect_fn=connect_fn, sleep_fn=retry_sleep, rand_fn=rand_fn)
+    if limit > 0:
+        pending = pending[:limit]
+
+    total_batches = -(-len(pending) // BATCH) if pending else 0
+    log(f"{len(pending)} pending items → {total_batches} batches (budget: {max_calls} Gemini calls)")
+
+    counts: dict[str, int | bool] = {
+        "ingested": 0,
+        "rejected": 0,
+        "unanswered": 0,
+        "geocoded": 0,
+        "centroid": 0,
+        "calls_used": 0,
+        "stopped_early": False,
+    }
+    geo_cache: dict[str, dict | None] = {}
+    calls_used = 0
+    consecutive_transient_failures = 0
+    deferred_items = 0
+
+    for start in range(0, len(pending), BATCH):
+        batch_num = start // BATCH + 1
+        if calls_used >= max_calls:
+            counts["stopped_early"] = True
+            remaining = (len(pending) - start) + deferred_items
+            log(f"  batch {batch_num}/{total_batches}: reached {max_calls}-call budget; {remaining} items left pending")
+            break
+        batch = pending[start:start + BATCH]
+        try:
+            results, attempts = call_gemini_with_retry(
+                lambda items=batch: gemini_call(client, build_prompt(items)),
+                budget_remaining=max_calls - calls_used,
+                sleep_fn=retry_sleep,
+                rand_fn=rand_fn,
+            )
+            calls_used += attempts
+            consecutive_transient_failures = 0
+        except GeminiQuotaError as exc:
+            calls_used += exc.attempts
+            counts["stopped_early"] = True
+            remaining = (len(pending) - start) + deferred_items
+            log(
+                f"  batch {batch_num}/{total_batches}: Gemini daily quota reached ({str(exc)[:120]}); "
+                f"stopping, {remaining} items left pending"
+            )
+            break
+        except GeminiTransientError as exc:
+            calls_used += exc.attempts
+            consecutive_transient_failures += 1
+            deferred_items += len(batch)
+            log(
+                f"  batch {batch_num}/{total_batches}: Gemini transient failure after {exc.attempts} attempts "
+                f"({str(exc.cause)[:120]}); leaving {len(batch)} items pending"
+            )
+            if consecutive_transient_failures >= 2 or calls_used >= max_calls:
+                counts["stopped_early"] = True
+                remaining = (len(pending) - (start + len(batch))) + deferred_items
+                log(
+                    f"  stopping enrichment after {consecutive_transient_failures} consecutive transient failures; "
+                    f"{remaining} items left pending"
+                )
+                break
+            continue
+        except Exception as error:  # noqa: BLE001 — non-transient error: stop; the rest stays pending
+            calls_used += 1
+            counts["stopped_early"] = True
+            remaining = (len(pending) - start) + deferred_items
+            log(
+                f"  batch {batch_num}/{total_batches}: Gemini failed ({type(error).__name__}: {str(error)[:120]}); "
+                f"stopping, {remaining} items left pending"
+            )
+            break
+
+        by_id = {str(result.get("id")): result for result in results if isinstance(result, dict)}
+        event_rows: list[dict] = []
+        status_updates: list[tuple[str, str, str]] = []
+        batch_ingested = 0
+        batch_rejected = 0
+        batch_unanswered = 0
+        batch_geocoded = 0
+        batch_centroid = 0
+
+        for item in batch:
+            result = by_id.get(item["item_id"])
+            if result is None:
+                batch_unanswered += 1  # left pending: retried on the next run
+                continue
+            specificity = result.get("locationSpecificity") or "country"
+            query = geocode.build_query(result.get("location") or {}, specificity)
+            coords = None
+            if query and specificity in SPECIFICITY:
+                cache_key = query.strip().lower()
+                if cache_key not in geo_cache:
+                    geo_cache[cache_key] = geocode_lookup(query)
+                    nominatim_sleep(1.1)  # Nominatim fair use
+                coords = geo_cache[cache_key]
+            placed = placement(result, coords, centroids)
+            verdict = verdict_for(result, placed)
+            if placed is None:
+                status_updates.append(("rejected", json.dumps(verdict), item["item_id"]))
+                batch_rejected += 1
+                continue
+            if placed["geo_source"] == "openstreetmap":
+                batch_geocoded += 1
+            else:
+                batch_centroid += 1
+            significance = result.get("significance")
+            layer = result.get("layerId") if result.get("layerId") in LAYER_IDS else "news"
+            valid_sig = isinstance(significance, (int, float)) and not isinstance(significance, bool) and 0 <= significance <= 100
+            event_rows.append({
+                "event_id": f"rss:{item['item_id'][:20]}",
+                "source": sources.SOURCE_BY_PUBLISHER[item["publisher_id"]],
+                "item_id": item["item_id"],
+                "category": layer,
+                "title": item["title"],
+                "summary": result.get("summary") or item["summary"],
+                "url": item["url"],
+                "image_url": item["image_url"],
+                "occurred_at": item["published_at"] or item["fetched_at"],
+                **placed,
+                "significance": float(significance) if valid_sig else 30.0,
+                "keywords": json.dumps(clean_terms(result.get("keywords"))),
+                "publisher_id": item["publisher_id"],
+                "verification": json.dumps(verdict),
+            })
+            status_updates.append((
+                "ingested",
+                json.dumps({**verdict, "summary": result.get("summary"), "layerId": layer}),
+                item["item_id"],
+            ))
+            batch_ingested += 1
+
+        if event_rows or status_updates:
+            def _write_batch(conn, events=event_rows, updates=status_updates) -> None:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        if events:
+                            cur.executemany(_EVENT_INSERT, events)
+                        if updates:
+                            cur.executemany(_FEED_ITEM_STATUS_UPDATE, updates)
+
+            run_db_with_retry(_write_batch, connect_fn=connect_fn, sleep_fn=retry_sleep, rand_fn=rand_fn)
+
+        counts["ingested"] += batch_ingested
+        counts["rejected"] += batch_rejected
+        counts["unanswered"] += batch_unanswered
+        counts["geocoded"] += batch_geocoded
+        counts["centroid"] += batch_centroid
+        counts["calls_used"] = calls_used
+        log(f"  batch {batch_num}/{total_batches}: {counts}")
+
+    counts["calls_used"] = calls_used
+    return counts
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Enrich pending news items and add them to mart.event")
     parser.add_argument("--limit", type=int, default=0, help="Only process this many pending items")
+    parser.add_argument("--max-calls", type=int, default=MAX_CALLS, help="Stop after this many Gemini calls (default: %(default)s)")
     args = parser.parse_args()
 
     load_repo_env()
     key = os.environ.get("GOOGLE_API_KEY", "").strip()
     if not database_configured() or not key:
         raise SystemExit("DATABASE_URL and GOOGLE_API_KEY are required")
-    import psycopg
     from google import genai  # type: ignore
 
     client = genai.Client(api_key=key)
-    centroids = country_centroids()
-    counts = {"ingested": 0, "rejected": 0, "unanswered": 0, "geocoded": 0, "centroid": 0}
-    with psycopg.connect(database_url(), connect_timeout=20) as conn:
-        rows = conn.execute("""
-            SELECT f.item_id, f.publisher_id, p.name, f.url, f.title, f.summary, f.image_url, f.published_at, f.fetched_at
-            FROM raw.feed_item f JOIN mart.publisher p USING (publisher_id)
-            WHERE f.status = 'pending' AND f.publisher_id = ANY(%s)
-            ORDER BY f.published_at DESC NULLS LAST
-        """, (list(sources.SOURCE_BY_PUBLISHER),)).fetchall()
-        keys = ("item_id", "publisher_id", "publisher_name", "url", "title", "summary", "image_url", "published_at", "fetched_at")
-        pending = [dict(zip(keys, row)) for row in rows][: args.limit or None]
-        print(f"{len(pending)} pending items → {-(-len(pending) // BATCH)} Gemini calls")
-
-        for start in range(0, len(pending), BATCH):
-            batch = pending[start:start + BATCH]
-            try:
-                results = call_gemini(client, build_prompt(batch))
-            except Exception as error:  # noqa: BLE001 — quota or network: stop; the rest stays pending
-                print(f"  batch {start // BATCH + 1}: Gemini failed ({str(error)[:120]}); stopping, {len(pending) - start} items left pending")
-                break
-            by_id = {str(result.get("id")): result for result in results if isinstance(result, dict)}
-            for item in batch:
-                result = by_id.get(item["item_id"])
-                if result is None:
-                    counts["unanswered"] += 1  # left pending: retried on the next run
-                    continue
-                specificity = result.get("locationSpecificity") or "country"
-                query = geocode.build_query(result.get("location") or {}, specificity)
-                coords = None
-                if query and specificity in SPECIFICITY:
-                    coords = geocode.geocode(query)
-                    time.sleep(1.1)  # Nominatim fair use
-                placed = placement(result, coords, centroids)
-                verdict = verdict_for(result, placed)
-                if placed is None:
-                    conn.execute("UPDATE raw.feed_item SET status = 'rejected', verdict = %s::jsonb WHERE item_id = %s",
-                                 (json.dumps(verdict), item["item_id"]))
-                    counts["rejected"] += 1
-                    continue
-                counts["geocoded" if placed["geo_source"] == "openstreetmap" else "centroid"] += 1
-                significance = result.get("significance")
-                layer = result.get("layerId") if result.get("layerId") in LAYER_IDS else "news"
-                conn.execute(_EVENT_INSERT, {
-                    "event_id": f"rss:{item['item_id'][:20]}", "source": sources.SOURCE_BY_PUBLISHER[item["publisher_id"]],
-                    "item_id": item["item_id"], "category": layer, "title": item["title"],
-                    "summary": result.get("summary") or item["summary"], "url": item["url"], "image_url": item["image_url"],
-                    "occurred_at": item["published_at"] or item["fetched_at"], **placed,
-                    "significance": float(significance) if isinstance(significance, (int, float)) and 0 <= significance <= 100 else 30.0,
-                    "keywords": json.dumps(clean_terms(result.get("keywords"))),
-                    "publisher_id": item["publisher_id"], "verification": json.dumps(verdict),
-                })
-                conn.execute("UPDATE raw.feed_item SET status = 'ingested', verdict = %s::jsonb WHERE item_id = %s",
-                             (json.dumps({**verdict, "summary": result.get("summary"), "layerId": layer}), item["item_id"]))
-                counts["ingested"] += 1
-            conn.commit()  # per batch: a crash never repeats finished items
-            print(f"  batch {start // BATCH + 1}/{-(-len(pending) // BATCH)}: {counts}")
+    counts = enrich_pending(client, limit=args.limit, max_calls=args.max_calls)
     print(json.dumps(counts))
 
 

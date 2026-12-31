@@ -17,10 +17,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
-if str(API_DIR) not in sys.path:
-    sys.path.insert(0, str(API_DIR))
+for path in (API_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
+from jobs.retry import run_db_with_retry  # noqa: E402
 
 # (label, count query, delete query); each takes the cutoff in days as %(days)s.
 STEPS = (
@@ -62,17 +64,19 @@ def main() -> None:
     load_repo_env()
     if not database_configured():
         raise SystemExit("DATABASE_URL is not set")
-    import psycopg
 
-    counts = {}
-    with psycopg.connect(database_url(), connect_timeout=20) as conn:
-        for label, count_sql, delete_sql in STEPS:
-            if args.dry_run:
+    def _run_prune(conn) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        if args.dry_run:
+            for label, count_sql, _delete_sql in STEPS:
                 counts[label] = conn.execute(count_sql, {"days": args.days}).fetchone()[0]
-            else:
+            return counts
+        with conn.transaction():
+            for label, _count_sql, delete_sql in STEPS:
                 counts[label] = conn.execute(delete_sql, {"days": args.days}).rowcount
-        if not args.dry_run:
-            conn.commit()
+        return counts
+
+    counts = run_db_with_retry(_run_prune)
     print(json.dumps({"days": args.days, "dryRun": args.dry_run, "removed" if not args.dry_run else "wouldRemove": counts}))
 
 

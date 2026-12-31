@@ -14,10 +14,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
-if str(API_DIR) not in sys.path:
-    sys.path.insert(0, str(API_DIR))
+for path in (API_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
 from jobs.ingest.images import SOURCES, fill_missing_images  # noqa: E402
 
 
@@ -35,10 +36,8 @@ def main() -> None:
     load_repo_env()
     if not database_configured():
         raise SystemExit("DATABASE_URL is not set")
-    import psycopg
 
-    with psycopg.connect(database_url(), connect_timeout=20) as conn:
-        result = fill_missing_images(conn, sources=sources, limit=args.limit, dry_run=args.dry_run)
+    result = fill_missing_images(sources=sources, limit=args.limit, dry_run=args.dry_run)
     print(json.dumps(result, indent=2))
 
 

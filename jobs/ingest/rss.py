@@ -32,18 +32,33 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DIR = REPO_ROOT / "apps" / "api"
-if str(API_DIR) not in sys.path:
-    sys.path.insert(0, str(API_DIR))
+for path in (API_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 import feedparser  # noqa: E402
 
-from db import database_configured, database_url, load_repo_env  # noqa: E402
+from db import database_configured, load_repo_env  # noqa: E402
 from jobs.news import sources  # noqa: E402
+from jobs.retry import run_db_with_retry  # noqa: E402
 
 USER_AGENT = "Mozilla/5.0 (compatible; eye-of-horus/1.0; +https://github.com/tm1944/eye-of-horus)"
 TIMEOUT = 15
 MAX_ERRORS = 5  # a feed failing this many times in a row is skipped until reset
 SUMMARY_CHARS = 600
+BATCH_SIZE = 100
+_FEED_UPDATE = """
+UPDATE mart.feed SET last_fetched_at = %s, last_status = %s,
+  etag = COALESCE(%s, etag), last_modified = COALESCE(%s, last_modified),
+  error_count = CASE WHEN %s THEN 0 ELSE error_count + 1 END,
+  last_item_at = GREATEST(last_item_at, %s)
+WHERE feed_url = %s
+"""
+_FEED_ITEM_INSERT = """
+INSERT INTO raw.feed_item (item_id, feed_url, publisher_id, country_iso3, url, title, summary, image_url, language, published_at, fetched_at)
+VALUES (%(item_id)s, %(feed_url)s, %(publisher_id)s, %(country_iso3)s, %(url)s, %(title)s, %(summary)s, %(image_url)s, %(language)s, %(published_at)s, now())
+ON CONFLICT (item_id) DO NOTHING
+"""
 TRACKING = re.compile(r"^(utm_|fbclid$|gclid$|mc_|ref$|ref_src$|cmpid$|ito$|ns_|at_|xtor$|ocid$|taid$|amp$)", re.I)
 # Obvious non-news, by title or URL path. Kept short and conservative: enrichment judges the rest.
 JUNK_TITLE = re.compile(r"\b(horoscope|sponsored|advertorial|partner content|crossword|sudoku|wordle|quiz of the|deal of the day|coupon|promo code|best deals?)\b", re.I)
@@ -173,72 +188,105 @@ def main() -> None:
     load_repo_env()
     if not database_configured():
         raise SystemExit("DATABASE_URL is not set")
-    import psycopg
 
     now = datetime.now(timezone.utc)
     since = now - timedelta(hours=args.hours)
-    with psycopg.connect(database_url(), connect_timeout=20) as conn:
+
+    # Phase 1: sync outlets and load approved feeds in a short-lived connection.
+    def _load_feeds(conn):
         if not args.dry_run:
-            sources.sync(conn)
-        rows = conn.execute("""
+            with conn.transaction():
+                sources.sync(conn)
+        return conn.execute(
+            """
             SELECT f.feed_url, f.publisher_id, p.country_iso3, f.etag, f.last_modified, f.last_fetched_at, f.poll_minutes
             FROM mart.feed f JOIN mart.publisher p USING (publisher_id)
             WHERE p.status = 'approved' AND f.error_count < %s
-        """, (MAX_ERRORS,)).fetchall()
-        feeds = [dict(zip(("feed_url", "publisher_id", "country_iso3", "etag", "last_modified", "last_fetched_at", "poll_minutes"), row)) for row in rows]
-        due = [f for f in feeds if args.force or not f["last_fetched_at"] or now - f["last_fetched_at"] >= timedelta(minutes=f["poll_minutes"])]
-        print(f"{len(due)} of {len(feeds)} feeds due")
+            """,
+            (MAX_ERRORS,),
+        ).fetchall()
 
-        with futures.ThreadPoolExecutor(12) as pool:
-            results = list(pool.map(fetch_feed, due))
+    rows = run_db_with_retry(_load_feeds)
+    feeds = [dict(zip(("feed_url", "publisher_id", "country_iso3", "etag", "last_modified", "last_fetched_at", "poll_minutes"), row)) for row in rows]
+    due = [f for f in feeds if args.force or not f["last_fetched_at"] or now - f["last_fetched_at"] >= timedelta(minutes=f["poll_minutes"])]
+    print(f"{len(due)} of {len(feeds)} feeds due")
 
-        statuses: Counter = Counter()
-        dropped: Counter = Counter()
-        candidates: dict[str, list[dict]] = defaultdict(list)
-        for feed, result in zip(due, results):
-            statuses[result["status"].split(":")[0]] += 1
-            if result.get("parsed") is not None:
-                items, reasons = items_from(feed, result["parsed"], since, now)
-                dropped.update(reasons)
-                candidates[feed["publisher_id"]].extend(items)
+    # Phase 2: fetch all due feeds over HTTP with no DB connection open.
+    with futures.ThreadPoolExecutor(12) as pool:
+        results = list(pool.map(fetch_feed, due))
 
-        # Skip items already stored, then keep the newest --cap per outlet.
-        all_ids = [item["item_id"] for items in candidates.values() for item in items]
-        known = {row[0] for row in conn.execute("SELECT item_id FROM raw.feed_item WHERE item_id = ANY(%s)", (all_ids,))} if all_ids else set()
+    statuses: Counter = Counter()
+    dropped: Counter = Counter()
+    candidates: dict[str, list[dict]] = defaultdict(list)
+    for feed, result in zip(due, results):
+        statuses[result["status"].split(":")[0]] += 1
+        if result.get("parsed") is not None:
+            items, reasons = items_from(feed, result["parsed"], since, now)
+            dropped.update(reasons)
+            candidates[feed["publisher_id"]].extend(items)
+
+    # Phase 3: dedupe against stored items and batch-write results in one short-lived transaction.
+    all_ids = [item["item_id"] for items in candidates.values() for item in items]
+
+    def _persist_phase(conn) -> tuple[dict[str, list[dict]], Counter, int]:
+        phase_dropped: Counter = Counter()
+        known = (
+            {row[0] for row in conn.execute("SELECT item_id FROM raw.feed_item WHERE item_id = ANY(%s)", (all_ids,))}
+            if all_ids
+            else set()
+        )
         keep: dict[str, list[dict]] = {}
         for publisher, items in candidates.items():
             unique = {item["item_id"]: item for item in items if item["item_id"] not in known}
-            if len(unique) < len({i["item_id"] for i in items}):
-                dropped["already stored"] += len({i["item_id"] for i in items}) - len(unique)
+            distinct_count = len({i["item_id"] for i in items})
+            if len(unique) < distinct_count:
+                phase_dropped["already stored"] += distinct_count - len(unique)
             keep[publisher] = fair_pick(list(unique.values()), args.cap)
-            dropped["over outlet cap"] += len(unique) - len(keep[publisher])
+            phase_dropped["over outlet cap"] += len(unique) - len(keep[publisher])
 
-        print(f"feeds: {dict(statuses)}")
-        print(f"dropped: {dict(dropped)}")
-        for publisher in sorted(keep, key=lambda key: -len(keep[key])):
-            print(f"  {publisher}: {len(keep[publisher])} new items")
         if args.dry_run:
-            return
+            return keep, phase_dropped, 0
 
+        feed_updates = []
         for feed, result in zip(due, results):
             ok = result["status"] in ("ok", "not_modified")
-            latest = max((item["published_at"] for item in keep.get(feed["publisher_id"], []) if item["feed_url"] == feed["feed_url"] and item["published_at"]), default=None)
-            conn.execute("""
-                UPDATE mart.feed SET last_fetched_at = %s, last_status = %s,
-                  etag = COALESCE(%s, etag), last_modified = COALESCE(%s, last_modified),
-                  error_count = CASE WHEN %s THEN 0 ELSE error_count + 1 END,
-                  last_item_at = GREATEST(last_item_at, %s)
-                WHERE feed_url = %s
-            """, (now, result["status"], result.get("etag"), result.get("last_modified"), ok, latest, feed["feed_url"]))
+            latest = max(
+                (
+                    item["published_at"]
+                    for item in keep.get(feed["publisher_id"], [])
+                    if item["feed_url"] == feed["feed_url"] and item["published_at"]
+                ),
+                default=None,
+            )
+            feed_updates.append((
+                now,
+                result["status"],
+                result.get("etag"),
+                result.get("last_modified"),
+                ok,
+                latest,
+                feed["feed_url"],
+            ))
+        all_new_items = [item for items in keep.values() for item in items]
         stored = 0
-        for items in keep.values():
-            for item in items:
-                stored += conn.execute("""
-                    INSERT INTO raw.feed_item (item_id, feed_url, publisher_id, country_iso3, url, title, summary, image_url, language, published_at, fetched_at)
-                    VALUES (%(item_id)s, %(feed_url)s, %(publisher_id)s, %(country_iso3)s, %(url)s, %(title)s, %(summary)s, %(image_url)s, %(language)s, %(published_at)s, now())
-                    ON CONFLICT (item_id) DO NOTHING
-                """, item).rowcount
-        conn.commit()
+        with conn.transaction():
+            with conn.cursor() as cur:
+                if feed_updates:
+                    cur.executemany(_FEED_UPDATE, feed_updates)
+                for start in range(0, len(all_new_items), BATCH_SIZE):
+                    chunk = all_new_items[start:start + BATCH_SIZE]
+                    cur.executemany(_FEED_ITEM_INSERT, chunk)
+                    if cur.rowcount and cur.rowcount > 0:
+                        stored += cur.rowcount
+        return keep, phase_dropped, stored
+
+    keep, phase_dropped, stored = run_db_with_retry(_persist_phase)
+    dropped.update(phase_dropped)
+    print(f"feeds: {dict(statuses)}")
+    print(f"dropped: {dict(dropped)}")
+    for publisher in sorted(keep, key=lambda key: -len(keep[key])):
+        print(f"  {publisher}: {len(keep[publisher])} new items")
+    if not args.dry_run:
         print(f"stored {stored} pending items in raw.feed_item")
 
 
