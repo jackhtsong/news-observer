@@ -36,8 +36,8 @@ directories and simulated database failures, never a real database or credential
 | `GET /health` | `ok`, `database` (`ok`, `fixture`, `error`, or `dark`), `dataSource`, `usingFixtures`, `sourceStatus`, `warmupMs`, `lastIngestAt` |
 | `GET /events` | `{generatedAt, sourceStatus, events, nextCursor}` |
 | `GET /events/{id}` | One Event |
-| `GET /events/{id}/links` | The EventLinks that touch that event |
-| `GET /links` | Every EventLink |
+| `GET /events/{id}/links` | Full EventLinks (with `rationale`, `citations`, `model`) touching that event |
+| `GET /links` | Compact EventLink summaries (`id`, `sourceId`, `targetId`, `relation`, `confidence`, with empty `rationale`, `citations`, `model`) |
 
 `/events` query parameters: `types` (comma-separated `layerId`s), `start` (inclusive) and `end`
 (exclusive) as timezone-aware ISO timestamps, `minSignificance`, `limit` (default 2000, max 8000),
@@ -45,15 +45,23 @@ and `cursor` (from `nextCursor`). Events and links follow the
 shared schemas in [`packages/schema/`](../../packages/schema). Only categories that
 `event.schema.json` lists are read from the database.
 
-Rows that fail the schema are logged and omitted, even if that leaves none; `/health` reports how
-many in `detail`. A database outage serves the snapshot, or a `503` when there is none. A usable
-snapshot can report `ok: true` while `database` reports the outage.
-`sourceStatus` keys are `news`, `gdelt`, and `database`; feed status is `unknown` unless a job
-recorded it, and `fixture` for sample data.
+With a database configured, `/events` pushes filtering and keyset cursor paging (`(occurred_at DESC,
+event_id ASC)`) into SQL and checks a dataset fingerprint on each page, returning `409` if the
+filtered set changed mid-pagination. `/events/{id}` and `/events/{id}/links` query by `event_id`
+directly, `/links` returns compact arc summaries (clients load full reasoning on demand from
+`/events/{id}/links`), and `/health` runs a lightweight single-connection check (`SELECT 1`, last
+ingest time, and an O(1) `mart.event` probe) without reading all events. Repeated reads reuse
+version-validated in-process caches (bounded to 64 event pages plus the current link summary set).
+[`sql/011_api_indexes.sql`](../../sql/011_api_indexes.sql) adds supporting indexes on `mart.event`
+and `mart.event_link`; the API also runs cleanly before that migration is applied.
+
+Rows that fail the schema are logged and omitted, even if that leaves none. A database outage
+serves the snapshot, or a `503` when there is none. A usable snapshot can report `ok: true` while
+`database` reports the outage. `sourceStatus` keys are `news`, `gdelt`, and `database`; feed status
+is `unknown` unless a job recorded it, and `fixture` for sample data.
 
 Database connections require TLS, time out after five seconds, and limit statements to ten
-seconds. Reads load the complete dataset before filtering and paging, which suits the
-90-day window the daily cleanup keeps.
+seconds.
 
 ## Environment
 
