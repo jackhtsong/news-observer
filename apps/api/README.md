@@ -46,8 +46,8 @@ shared schemas in [`packages/schema/`](../../packages/schema). Only categories t
 `event.schema.json` lists are read from the database.
 
 With a database configured, `/events` pushes filtering and keyset cursor paging (`(occurred_at DESC,
-event_id ASC)`) into SQL and checks a dataset fingerprint on each page, returning `409` if the
-filtered set changed mid-pagination. `/events/{id}` and `/events/{id}/links` query by `event_id`
+event_id ASC)`) into SQL. A load that overlaps an ingest carries on from the last event sent; only a
+snapshot cursor used after the database recovers returns `409`. `/events/{id}` and `/events/{id}/links` query by `event_id`
 directly, `/links` returns compact arc summaries (clients load full reasoning on demand from
 `/events/{id}/links`), and `/health` runs a lightweight single-connection check (`SELECT 1`, last
 ingest time, and an O(1) `mart.event` probe) without reading all events. Repeated reads reuse

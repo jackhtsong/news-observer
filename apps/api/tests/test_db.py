@@ -664,7 +664,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(ping_fresh.status, "ok")
             self.assertEqual([e["id"] for e in restarted.events], ["ev:2"])
 
-    def test_fetch_mart_events_page_detects_stale_cursor_and_clears_cache(self):
+    def test_fetch_mart_events_page_continues_when_events_arrive_mid_load(self):
         base = datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc)
         rows = [
             _db_row("ev:1", "conflict", 80, base + timedelta(hours=2)),
@@ -683,10 +683,12 @@ class DatabaseTests(unittest.TestCase):
             state.rows.append(_db_row("ev:3", "conflict", 95, fresh_ts))
             state.last_ingest_at = fresh_ts
 
-            with self.assertRaises(db.CursorStaleError):
-                db.fetch_mart_events_page(limit=1, cursor=page1.next_cursor)
+            page2, ping2 = db.fetch_mart_events_page(limit=1, cursor=page1.next_cursor)
+            self.assertEqual(ping2.status, "ok")
+            self.assertEqual([e["id"] for e in page1.events + page2.events], ["ev:1", "ev:2"])
+            self.assertIsNone(page2.next_cursor)
 
-            # Restarting without a cursor must return fresh data (cache cleared on staleness).
+            # Restarting without a cursor must return fresh data (a new fingerprint misses the cache).
             restarted, ping_fresh = db.fetch_mart_events_page(limit=1)
             self.assertEqual(ping_fresh.status, "ok")
             self.assertEqual([e["id"] for e in restarted.events], ["ev:3"])
