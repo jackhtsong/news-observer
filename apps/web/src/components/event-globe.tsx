@@ -5,7 +5,7 @@ import Globe, { type GlobeMethods } from "react-globe.gl";
 import { AdditiveBlending, AlwaysStencilFunc, AmbientLight, BackSide, BufferAttribute, BufferGeometry, CatmullRomCurve3, Color, CylinderGeometry, DirectionalLight, EqualStencilFunc, FrontSide, Group, Mesh, MeshBasicMaterial, MeshLambertMaterial, NormalBlending, PerspectiveCamera, Raycaster, ReplaceStencilOp, ShaderMaterial, SphereGeometry, TubeGeometry, Vector2, Vector3, type Material, type Object3D } from "three";
 import { CATEGORIES, LABELS, isCurated, type CategoryHeatmap, type CategoryId, type LayerId, type ViewTab } from "@/lib/layers";
 import { densityField, heatmapSegments, sphereGrid, type SphereGrid } from "@/lib/heatmap-density";
-import type { Event, EventLink } from "@/lib/api";
+import { getEventLinks, type Event, type EventLink } from "@/lib/api";
 import { continentMaterial } from "@/lib/continent-material";
 import { cardsOverlap, placeCard, type CardRect } from "@/lib/card-placement";
 import { countryContains, type CountryFeature } from "@/lib/country-selection";
@@ -36,6 +36,9 @@ export type Selection = { kind: "location"; location: Location } | { kind: "even
 type Callout = Location & { id: string; color: string; event?: Event; retained?: boolean };
 
 const coordinate = (value: number, latitude: boolean) => `${Math.abs(value).toFixed(4)}° ${latitude ? value < 0 ? "S" : "N" : value < 0 ? "W" : "E"}`;
+const EMPTY_LINK_DETAILS = new Map<string, EventLink>();
+const isSummaryLink = (link: EventLink) =>
+  !link.rationale && !link.model && Array.isArray(link.citations) && link.citations.length === 0;
 const sourceHref = (value: string | null) => {
   try { const url = new URL(value ?? ""); return ["http:", "https:"].includes(url.protocol) ? url.href : null; } catch { return null; }
 };
@@ -440,6 +443,45 @@ export default function EventGlobe({ view, headlines, allEvents, links, events, 
   useEffect(() => { openLinkRef.current = openLink?.id ?? null; }, [openLink]);
   const linkIndex = useMemo(() => indexLinks(links.links ?? []), [links.links]);
   const linksById = useMemo(() => new Map((links.links ?? []).map(link => [link.id, link])), [links.links]);
+  const [linkDetails, setLinkDetails] = useState<{
+    source: EventLink[] | undefined;
+    map: Map<string, EventLink>;
+    failedFor: typeof openLink;
+  }>(() => ({ source: links.links, map: new Map(), failedFor: null }));
+  const detailedLinks = linkDetails.source === links.links ? linkDetails.map : EMPTY_LINK_DETAILS;
+  const failedCurrent = linkDetails.source === links.links && linkDetails.failedFor === openLink;
+  const openLinkSummary = openLink ? linksById.get(openLink.id) : undefined;
+  const needsLinkDetails = !!(
+    openLink &&
+    openLinkSummary &&
+    !detailedLinks.has(openLink.id) &&
+    !failedCurrent &&
+    isSummaryLink(openLinkSummary)
+  );
+  useEffect(() => {
+    if (!openLink || !needsLinkDetails) return;
+    const controller = new AbortController();
+    const source = links.links;
+    const summary = linksById.get(openLink.id);
+    getEventLinks(openLink.origin, controller.signal)
+      .then(fetched => {
+        if (controller.signal.aborted) return;
+        setLinkDetails(previous => {
+          const map = previous.source === source ? new Map(previous.map) : new Map<string, EventLink>();
+          for (const item of fetched) map.set(item.id, item);
+          if (!map.has(openLink.id) && summary) map.set(openLink.id, summary);
+          return { source, map, failedFor: null };
+        });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setLinkDetails(previous => {
+          const map = previous.source === source ? new Map(previous.map) : new Map<string, EventLink>();
+          return { source, map, failedFor: openLink };
+        });
+      });
+    return () => controller.abort();
+  }, [openLink, needsLinkDetails, links.links, linksById]);
 
   useEffect(() => {
     if (!container.current) return;
@@ -1642,9 +1684,9 @@ export default function EventGlobe({ view, headlines, allEvents, links, events, 
       {relationLabel(linksById.get(hoveredArcId)!.relation)} · {Math.round(linksById.get(hoveredArcId)!.confidence * 100)}%
     </div>}
     {openLink && linksById.get(openLink.id) && (() => {
-      const link = linksById.get(openLink.id)!;
-      const byId = new Map(allEvents.map(item => [item.id, item]));
-      return <LinkCard link={link} source={byId.get(link.sourceId)} target={byId.get(link.targetId)}
+      const link = detailedLinks.get(openLink.id) ?? linksById.get(openLink.id)!;
+      return <LinkCard link={link} source={eventsById.get(link.sourceId)} target={eventsById.get(link.targetId)}
+        loadingDetails={needsLinkDetails}
         x={openLink.x} y={openLink.y} stageWidth={openLink.width} stageHeight={openLink.height}
         onVisit={visitEvent} onClose={closeLink} />;
     })()}

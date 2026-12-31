@@ -11,6 +11,7 @@ type Props = {
   link: EventLink;
   source?: Event;
   target?: Event;
+  loadingDetails?: boolean;
   /** Stage-relative click point; the card opens beside it, clamped inside the stage. */
   x: number;
   y: number;
@@ -38,7 +39,7 @@ function EventButton({ event, onVisit }: { event?: Event; onVisit: (event: Event
 }
 
 /** Details for one clicked arc: the hypothesis, its reasoning, and both linked events. */
-export default function LinkCard({ link, source, target, x, y, stageWidth, stageHeight, onVisit, onClose }: Props) {
+export default function LinkCard({ link, source, target, loadingDetails, x, y, stageWidth, stageHeight, onVisit, onClose }: Props) {
   const scores = Array.isArray(link.citations) ? null : link.citations as LinkScores;
   const paragraphs = link.rationale.split(/\n\s*\n/).map(text => text.trim()).filter(Boolean);
   const left = x + GAP + WIDTH + PAD <= stageWidth ? x + GAP : Math.max(PAD, x - GAP - WIDTH);
@@ -59,6 +60,7 @@ export default function LinkCard({ link, source, target, x, y, stageWidth, stage
       <span className="link-direction" aria-hidden="true">↓</span>
       <EventButton event={target} onVisit={onVisit} />
     </div>
+    {loadingDetails && <p className="link-model" role="status">Loading details…</p>}
     {paragraphs.length > 0 && <section className="link-reasoning">
       <h4>Reasoning</h4>
       {paragraphs.map((text, index) => {
